@@ -11,7 +11,6 @@ requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.14,<2",
     "fastapi>=0.115,<1",
-    "google-cloud-pubsub>=2.42,<3",
     "psycopg[binary]>=3.2,<4",
     "pydantic-settings>=2.7,<3",
     "sqlalchemy[asyncio]>=2.0.36,<2.1",
@@ -19,7 +18,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+pubsub = ["google-cloud-pubsub>=2.42,<3"]
 dev = [
+    "distributed-cloud-scheduler[pubsub]",
     "httpx>=0.27",
     "mypy>=1.14",
     "pytest>=8.3",
@@ -29,6 +30,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+distributed_cloud_scheduler = ["py.typed", "migrations/script.py.mako"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

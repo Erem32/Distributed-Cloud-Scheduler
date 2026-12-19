@@ -90,7 +90,7 @@ def test_database_connect_timeout_is_a_bounded_positive_integer(timeout: float) 
     [
         {"worker_task_timeout_seconds": 0},
         {"worker_task_timeout_seconds": float("inf")},
-        {"worker_task_timeout_seconds": 31},
+        {"worker_task_timeout_seconds": 241, "worker_lease_seconds": 300},
         {"worker_poll_interval_seconds": 0},
         {"worker_poll_interval_seconds": float("nan")},
         {"worker_poll_interval_seconds": 11},
@@ -148,3 +148,22 @@ def test_dispatch_budgets_are_bounded_and_allow_completion_margin(
 ) -> None:
     with pytest.raises(ValidationError):
         Settings(database_url=VALID_URL, _env_file=None, **overrides)
+
+
+def test_longest_job_fits_into_the_longest_lease() -> None:
+    settings = Settings(
+        database_url=VALID_URL,
+        worker_task_timeout_seconds=240,
+        worker_lease_seconds=300,
+        _env_file=None,
+    )
+    assert settings.worker_task_timeout_seconds == 240
+    # The lease isn't renewed, so the default one of 60 seconds would end during the job.
+    with pytest.raises(ValidationError, match="WORKER_LEASE_SECONDS must exceed"):
+        Settings(database_url=VALID_URL, worker_task_timeout_seconds=240, _env_file=None)
+
+
+def test_default_worker_budget_is_unchanged() -> None:
+    settings = Settings(database_url=VALID_URL, _env_file=None)
+    assert settings.worker_task_timeout_seconds == 15
+    assert settings.worker_lease_seconds == 60
