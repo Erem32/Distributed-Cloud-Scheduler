@@ -8,7 +8,7 @@ WORKDIR /build
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN python -m pip install --no-cache-dir --no-compile .
+RUN python -m pip install --no-cache-dir --no-compile ".[pubsub]"
 
 FROM python:3.12-slim-bookworm AS runtime
 
@@ -21,7 +21,6 @@ WORKDIR /app
 
 COPY --from=build /opt/venv /opt/venv
 COPY alembic.ini ./
-COPY migrations ./migrations
 RUN useradd --create-home --uid 10001 scheduler
 
 USER 10001:10001

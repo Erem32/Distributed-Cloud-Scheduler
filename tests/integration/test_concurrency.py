@@ -306,7 +306,11 @@ async def test_transient_database_poll_error_does_not_stop_the_worker(
     polls = 0
 
     async def transient_poll(
-        database: Database, configured: Settings, *, stop_event: asyncio.Event | None = None
+        database: Database,
+        configured: Settings,
+        *,
+        stop_event: asyncio.Event | None = None,
+        handlers: object = None,
     ) -> bool:
         nonlocal polls
         polls += 1

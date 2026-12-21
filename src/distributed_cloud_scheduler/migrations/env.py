@@ -20,10 +20,18 @@ if config.config_file_name is not None:
 target_metadata = jobs.Job.metadata
 
 
+def database_url() -> str:
+    """The migrate command hands its settings over; plain Alembic reads the environment."""
+    settings = config.attributes.get("settings")
+    if not isinstance(settings, Settings):
+        settings = Settings()
+    return settings.database_url.get_secret_value()
+
+
 def run_migrations_offline() -> None:
     """Generate SQL without creating a database connection."""
     context.configure(
-        url=Settings().database_url.get_secret_value(),
+        url=database_url(),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -36,10 +44,7 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     """Use psycopg's synchronous driver for this independent command."""
     # A direct URL avoids ConfigParser interpolation of percent-encoded credentials.
-    engine = create_engine(
-        Settings().database_url.get_secret_value(),
-        poolclass=NullPool,
-    )
+    engine = create_engine(database_url(), poolclass=NullPool)
     try:
         with engine.connect() as connection:
             context.configure(

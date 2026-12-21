@@ -5,8 +5,6 @@
 !alembic.ini
 !src/
 !src/**
-!migrations/
-!migrations/**
 **/__pycache__/
 **/*.pyc
 **/*.egg-info/

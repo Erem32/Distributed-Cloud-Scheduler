@@ -21,7 +21,7 @@ flowchart LR
     API -->|Atomic job and dispatch intent| DB[(PostgreSQL)]
     Scheduler[Scheduler] -->|Admit due jobs| DB
     Worker[Polling worker] -->|Claim and persist attempts/outcomes| DB
-    Worker --> Tasks[Deterministic handlers]
+    Worker --> Tasks[Job handlers: built-in or your own]
     Dispatcher[Optional dispatcher] -->|Lease/finalize outbox| DB
     Dispatcher --> Emulator[Local Pub/Sub emulator]
     Emulator --> Push[Separate push worker]
@@ -149,27 +149,127 @@ candidates a five-second preference, capped at 45 seconds; older eligibility age
 ahead of fresh urgent work. Retries and manual recovery begin new eligibility
 episodes. This policy does not promise preemption or global execution ordering.
 
-Other handlers are `sleep` (`{"seconds": 0.05}`, at most 10 seconds) and
+Other built-in handlers are `sleep` (`{"seconds": 0.05}`, at most 10 seconds) and
 `calculation` (up to 1,000 finite numbers within ±1 billion). The API validates
 bounded generic JSON; handler-specific validation occurs during execution.
 Unknown types and invalid handler inputs become permanent failures.
 
 Runtime settings live in [config.py](src/distributed_cloud_scheduler/config.py).
 The worker defaults to concurrency 1, a 0.5-second idle poll, a 15-second task
-timeout and a 60-second lease. Host commands read `.env`; Compose passes the
-internal database URL. Supply other container overrides explicitly, for example:
+timeout and a 60-second lease. A job may take up to 240 seconds
+(`WORKER_TASK_TIMEOUT_SECONDS`). The lease is set once, when the job is claimed,
+and isn't renewed, so `WORKER_LEASE_SECONDS` (at most 300) must be more than
+5 seconds longer. Other combinations are refused at the start. Host commands read
+`.env`; Compose passes the internal database URL. Supply other container overrides explicitly, for example:
 
 ```powershell
 docker compose run --rm --pull never -e WORKER_CONCURRENCY=5 api python -m distributed_cloud_scheduler.worker
 ```
 
+## Use it in another project
+
+Install it at one exact commit. Without an extra, Google's Pub/Sub package isn't installed:
+
+```text
+distributed-cloud-scheduler @ git+https://github.com/Erem32/Distributed-Cloud-Scheduler@<full commit>
+distributed-cloud-scheduler[pubsub] @ git+...   # only for the dispatcher and Pub/Sub
+```
+
+**1. Set up the database.** The migrations are part of the package. This command reads
+`DATABASE_URL`, works in any folder and changes nothing when it is repeated:
+
+```powershell
+python -m distributed_cloud_scheduler.migrate
+```
+
+From Python, the same is `migrate(settings)` in `distributed_cloud_scheduler.migrate`.
+
+**2. Add your own job types.** A handler is an async function. It gets the payload and the
+attempt number, and returns the result as a JSON object of at most 64 KiB:
+
+```python
+# my_worker.py
+from pydantic import JsonValue
+
+from distributed_cloud_scheduler.tasks import TaskError
+from distributed_cloud_scheduler.worker import main
+
+
+async def send_report(payload: dict[str, JsonValue], attempt: int) -> dict[str, JsonValue]:
+    if payload.get("to") is None:
+        raise TaskError("no_receiver", retryable=False)  # repeating it can't help
+    return {"sent_to": payload["to"]}
+
+
+if __name__ == "__main__":
+    main({"send_report": send_report})
+```
+
+`python my_worker.py` works until it is stopped, `--once` runs at most one job, and
+`--drain` stops when nothing is due. Inside a running event loop, use
+`await run_worker(settings, handlers={...}, drain=True)` instead.
+
+- Your job types **replace** the built-in ones. To keep those too, pass
+  `{**BUILT_IN_HANDLERS, "send_report": send_report}`.
+- `TaskError(code, retryable=...)` decides whether the job is tried again. Any other
+  exception and a timeout count as retryable. Only the code is saved, never the message.
+- Any well-formed job type can be saved. If the worker has no handler for it, the job
+  fails permanently with `unknown_task`. So start a worker that knows a new job type
+  before saving the first job, and never run workers with different job types on one database.
+- The time limit can only interrupt a handler at an `await`. Run blocking code with
+  `asyncio.to_thread`; a thread that has started isn't stopped by the limit.
+
+**3. Save a job.** With a key, a repeated request changes nothing and returns the first job:
+
+```python
+database = Database(settings)  # from .database, once per application; end with .dispose()
+
+async with database.session_factory() as session:
+    saved = await create_or_replay_job(  # from .jobs, like JobCreate
+        session,
+        JobCreate(type="send_report", payload={"to": "ada"}),
+        idempotency_key="report:ada:2030-01-01",
+    )
+print(saved.job.id, saved.created)  # created is False for a repeated request
+```
+
+A key has 1-128 letters, digits or `._:-`, so no `/`. The same key with other content
+raises `IdempotencyConflict`. On Windows, psycopg needs the event loop from
+`distributed_cloud_scheduler.__main__.create_event_loop`.
+
+### What `--drain` counts as due
+
+| Job | Due? |
+| --- | --- |
+| New (`PENDING`, `QUEUED`) | Yes |
+| Waiting for a retry (`RETRY_WAIT`) | Once its time has come. The worker doesn't wait for it |
+| `RUNNING`, but its worker died | Once its lease has ended. The lost attempt is recorded and the job gets its normal retry time, which is usually in the future, so a later start finishes it |
+| `RUNNING` in another worker | No |
+| `SCHEDULED` | No. The scheduler process turns it into a new job first |
+
+The worker finishes its own running jobs, checks once more and then exits with code 0,
+also when jobs failed: their outcome is in the database. It exits with an error when
+the database can't be reached. A platform that starts the worker on demand can use this
+question; anything above 0 means "start":
+
+```sql
+SELECT count(*) FROM jobs
+WHERE status IN ('PENDING', 'QUEUED')
+   OR (status = 'RETRY_WAIT' AND next_attempt_at <= clock_timestamp())
+   OR (status = 'RUNNING' AND lease_expires_at <= clock_timestamp());
+```
+
 ## Verification
 
-As validated on **2026-10-10**, the local quality gate passed Ruff, strict mypy
-for 22 source files and **1,125 tests with no skips**, including real PostgreSQL
+The [CI workflow](.github/workflows/ci.yml) runs Ruff, strict mypy and all tests with a
+real PostgreSQL 17 on Python 3.12.
+
+As validated on **2026-12-19**, the local quality gate passed Ruff, strict mypy
+for 33 source files and **1,172 tests with no skips**, including real PostgreSQL
 migration, concurrency, cancellation, retry, ownership and recovery cases.
-Alembic reported no schema drift. The host used Python 3.13.1; the container used
-Python 3.12.15, which does not establish a full Python-version compatibility matrix.
+Alembic reported no schema drift. The checks ran on Windows with Python 3.13.1 and
+in a Linux container with Python 3.12.16, which does not establish a full
+Python-version compatibility matrix.
 
 Create the dedicated test database once, using the example's `scheduler` user
 (or your configured `POSTGRES_USER`):
@@ -184,7 +284,7 @@ Set `TEST_DATABASE_URL` to that database using the `postgresql+psycopg` driver;
 its name must end in `_test` and differ from `DATABASE_URL`. Tests create and
 remove their own random schemas. A missing test URL skips integration tests;
 such a run does not validate database semantics. SQLite cannot validate these locks.
-The [check script](scripts/check.py) runs local checks, with no hosted CI.
+The [check script](scripts/check.py) runs the same checks locally.
 
 ## Performance measurements
 
@@ -283,6 +383,7 @@ Neither experiment establishes an SLA, cloud reliability or exactly-once effects
 The [emulator Compose file](compose.pubsub.yaml) and
 [SDK/push smoke](scripts/pubsub_smoke.py) exercise dispatch, duplicate delivery,
 retries, recovery, scheduling and priority without cloud credentials.
+It needs the extra `[pubsub]`, which `[dev]` and the Docker image include.
 With its emulator image already cached and the test database configured:
 
 ```powershell
@@ -300,11 +401,11 @@ hosting and production delivery are outside this project's validated scope.
 
 - [Application package](src/distributed_cloud_scheduler): API, domain, execution,
   scheduler, outbox, transport and observability.
-- [Migrations](migrations): explicit schema evolution and guarded compatibility.
+- [Migrations](src/distributed_cloud_scheduler/migrations): explicit schema evolution and guarded compatibility.
 - [Tests](tests): unit and PostgreSQL integration evidence.
 - [Scripts](scripts): local verification, SDK smoke and bounded experiments.
 - [Compose](compose.yaml) and [Dockerfile](Dockerfile): the local runtime.
 
-The project has no frontend, account system, hosted CI or required cloud service.
+The project has no frontend, account system or required cloud service.
 Swagger/OpenAPI is the interface. Retention, fleet metrics and task-specific
 external-side-effect idempotency remain future work.

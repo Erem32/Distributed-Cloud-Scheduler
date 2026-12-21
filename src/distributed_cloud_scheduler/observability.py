@@ -19,7 +19,7 @@ Service = Literal["api", "worker", "push_worker", "dispatcher", "scheduler"]
 _SERVICE_NAMES = frozenset(("api", "worker", "push_worker", "dispatcher", "scheduler"))
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
-_ATTEMPT_BUCKETS = (*_HTTP_BUCKETS, 15, 30)
+_ATTEMPT_BUCKETS = (*_HTTP_BUCKETS, 15, 30, 60, 120, 240)
 _ROUTES = frozenset(
     (
         "/health",
