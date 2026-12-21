@@ -33,6 +33,7 @@ from distributed_cloud_scheduler.idempotency import (
 from distributed_cloud_scheduler.priority import MAX_PRIORITY
 
 MAX_PAYLOAD_BYTES = 64 * 1024
+JOB_TYPE_PATTERN = r"^[a-z][a-z0-9_]*$"
 _SCHEDULE_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -240,7 +241,7 @@ class JobCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    type: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    type: str = Field(min_length=1, max_length=64, pattern=JOB_TYPE_PATTERN)
     payload: dict[str, JsonValue]
     max_attempts: int = Field(default=3, ge=1, le=20)
     priority: int = Field(

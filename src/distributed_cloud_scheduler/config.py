@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     database_url: SecretStr
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=30, allow_inf_nan=False)
     database_connect_timeout_seconds: int = Field(default=3, ge=1, le=30)
-    worker_task_timeout_seconds: float = Field(default=15, gt=0, le=30, allow_inf_nan=False)
+    worker_task_timeout_seconds: float = Field(default=15, gt=0, le=240, allow_inf_nan=False)
     worker_lease_seconds: int = Field(default=60, ge=1, le=300)
     worker_poll_interval_seconds: float = Field(default=0.5, gt=0, le=10, allow_inf_nan=False)
     worker_concurrency: int = Field(default=1, ge=1, le=20)

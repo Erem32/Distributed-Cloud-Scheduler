@@ -16,7 +16,7 @@ from distributed_cloud_scheduler.database import Database
 from distributed_cloud_scheduler.messaging import Publisher
 from distributed_cloud_scheduler.observability import METRICS, log_event
 from distributed_cloud_scheduler.outbox import claim_dispatch, complete_dispatch, fail_dispatch
-from distributed_cloud_scheduler.pubsub import PubSubPublisher
+from distributed_cloud_scheduler.pubsub import PubSubNotInstalled, PubSubPublisher
 from distributed_cloud_scheduler.pubsub_config import PubSubSettings
 
 logger = logging.getLogger(__name__)
@@ -195,6 +195,8 @@ def main() -> None:
             runner.run(_run_cli(Settings(), PubSubSettings(), once=arguments.once))
         except (KeyboardInterrupt, asyncio.CancelledError):
             return
+        except PubSubNotInstalled as error:
+            parser.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":

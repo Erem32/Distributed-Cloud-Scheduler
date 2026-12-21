@@ -1,20 +1,40 @@
-"""Google Pub/Sub publisher adapter with bounded, explicitly awaited RPCs."""
+"""Google Pub/Sub publisher adapter with bounded, explicitly awaited RPCs.
+
+Google's package is optional and comes with the extra `distributed-cloud-scheduler[pubsub]`.
+"""
 
 import math
 from uuid import UUID
 
-import grpc  # type: ignore[import-untyped]
-from google.pubsub_v1 import PublishRequest, PubsubMessage
-from google.pubsub_v1.services.publisher import PublisherAsyncClient
-from google.pubsub_v1.services.publisher.transports import PublisherGrpcAsyncIOTransport
-
 from distributed_cloud_scheduler.pubsub_config import PubSubSettings
+
+try:
+    import grpc  # type: ignore[import-untyped]
+    from google.pubsub_v1 import PublishRequest, PubsubMessage
+    from google.pubsub_v1.services.publisher import PublisherAsyncClient
+    from google.pubsub_v1.services.publisher.transports import PublisherGrpcAsyncIOTransport
+except ModuleNotFoundError as error:
+    _missing_module: str | None = error.name
+else:
+    _missing_module = None
+
+
+class PubSubNotInstalled(RuntimeError):
+    """Pub/Sub was used, but Google's optional package is missing."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Pub/Sub needs Google's optional package. "
+            "Install this project with its extra: distributed-cloud-scheduler[pubsub]"
+        )
 
 
 class PubSubPublisher:
     """Publish only job IDs; PostgreSQL and the dispatcher own durable retry."""
 
     def __init__(self, cloud: PubSubSettings, *, publish_timeout_seconds: float) -> None:
+        if _missing_module is not None:
+            raise PubSubNotInstalled
         if cloud.pubsub_topic is None:
             raise ValueError("PUBSUB_TOPIC is required for the publisher")
         if not math.isfinite(publish_timeout_seconds) or not 0 < publish_timeout_seconds <= 30:

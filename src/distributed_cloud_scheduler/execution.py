@@ -6,7 +6,7 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from distributed_cloud_scheduler.attempts import AttemptStatus, JobAttempt
@@ -33,6 +33,48 @@ class Claim:
     max_attempts: int = 3
 
 
+def _is_claimable() -> ColumnElement[bool]:
+    """New jobs, and retries whose time has come."""
+    return and_(
+        or_(
+            and_(
+                Job.status.in_((JobStatus.PENDING, JobStatus.QUEUED)),
+                or_(
+                    Job.generation > 0,
+                    Job.scheduled_at.is_(None),
+                    Job.scheduled_at <= func.clock_timestamp(),
+                ),
+            ),
+            and_(
+                Job.status == JobStatus.RETRY_WAIT,
+                Job.next_attempt_at <= func.clock_timestamp(),
+            ),
+        ),
+        Job.attempt_count < Job.max_attempts,
+    )
+
+
+def _is_expired() -> ColumnElement[bool]:
+    """Jobs whose worker died: they still say RUNNING, but their lease has ended."""
+    return and_(
+        Job.status == JobStatus.RUNNING,
+        Job.lease_expires_at <= func.clock_timestamp(),
+    )
+
+
+async def has_due_work(database: Database) -> bool:
+    """Ask, without locking, whether a worker has anything to do right now.
+
+    A claim skips rows that another transaction has locked, so "nothing claimed"
+    alone doesn't prove that nothing is due.
+    """
+    async with database.session_factory() as session:
+        due = await session.scalar(
+            select(Job.id).where(or_(_is_claimable(), _is_expired())).limit(1)
+        )
+    return due is not None
+
+
 async def claim_pending(database: Database, lease_seconds: int) -> Claim | None:
     """Claim due work by bounded priority/age preference in a short transaction."""
     return await _claim_available(database, lease_seconds)
@@ -50,23 +92,7 @@ async def _claim_available(
     if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds < 1:
         raise ValueError("lease_seconds must be a positive integer")
     async with database.session_factory() as session, session.begin():
-        candidates = select(Job).where(
-            or_(
-                and_(
-                    Job.status.in_((JobStatus.PENDING, JobStatus.QUEUED)),
-                    or_(
-                        Job.generation > 0,
-                        Job.scheduled_at.is_(None),
-                        Job.scheduled_at <= func.clock_timestamp(),
-                    ),
-                ),
-                and_(
-                    Job.status == JobStatus.RETRY_WAIT,
-                    Job.next_attempt_at <= func.clock_timestamp(),
-                ),
-            ),
-            Job.attempt_count < Job.max_attempts,
-        )
+        candidates = select(Job).where(_is_claimable())
         if job_id is not None:
             candidates = candidates.where(Job.id == job_id)
         job = await session.scalar(
@@ -225,10 +251,7 @@ async def recover_expired(
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise ValueError("limit must be an integer between 1 and 1000")
     async with database.session_factory() as session, session.begin():
-        candidates = select(Job).where(
-            Job.status == JobStatus.RUNNING,
-            Job.lease_expires_at <= func.clock_timestamp(),
-        )
+        candidates = select(Job).where(_is_expired())
         if job_id is not None:
             candidates = candidates.where(Job.id == job_id)
         expired_jobs = list(
