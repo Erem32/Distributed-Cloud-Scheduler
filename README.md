@@ -5,10 +5,12 @@ transactions, concurrent execution and explicit failure recovery. It supports
 immediate and scheduled jobs, submission idempotency, bounded retries, retained
 attempt history and priority with aging.
 
-The project runs locally through Docker Compose and Swagger UI. Its core
-correctness is tested against real PostgreSQL; performance and controlled
-recovery experiments include reviewable raw records. Cloud deployment is outside
-scope, and running the demo requires no cloud account or hosted service.
+It runs the jobs behind [Workflow Fixer](https://github.com/Erem32/workflow-fixer), a GitHub bot
+deployed on Azure that repairs security problems in GitHub Actions workflows.
+
+You can also run it on its own through Docker Compose and Swagger UI, with no cloud
+account. Its core correctness is tested against real PostgreSQL, and the performance
+and recovery experiments include their raw records.
 
 **Stack:** Python 3.12+, FastAPI, Pydantic, SQLAlchemy 2, psycopg, PostgreSQL 17,
 Alembic, asyncio, Docker, pytest, Ruff and strict mypy.
