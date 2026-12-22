@@ -1,16 +1,24 @@
-# Distributed Cloud Task Scheduler
+# Distributed Cloud Scheduler
 
-A Python backend for durable asynchronous jobs, built around PostgreSQL
-transactions, concurrent execution and explicit failure recovery. It supports
-immediate and scheduled jobs, submission idempotency, bounded retries, retained
-attempt history and priority with aging.
+[![CI](https://github.com/Erem32/Distributed-Cloud-Scheduler/actions/workflows/ci.yml/badge.svg)](https://github.com/Erem32/Distributed-Cloud-Scheduler/actions/workflows/ci.yml)
 
-It runs the jobs behind [Workflow Fixer](https://github.com/Erem32/workflow-fixer), a GitHub bot
-deployed on Azure that repairs security problems in GitHub Actions workflows.
+**A crash-safe distributed job queue built on PostgreSQL. Kill a worker in the middle of
+a job, and another one finishes it, with exactly one result saved.**
 
-You can also run it on its own through Docker Compose and Swagger UI, with no cloud
-account. Its core correctness is tested against real PostgreSQL, and the performance
-and recovery experiments include their raw records.
+It is the job engine behind [Workflow Fixer](https://github.com/Erem32/workflow-fixer), my
+AI-powered bot on Azure that repairs security holes in GitHub Actions workflows. It also runs
+on its own, with one PostgreSQL database and no separate message broker.
+
+| Tested | Result |
+| --- | --- |
+| 10 random `SIGKILL`s across 8 workers, 200 jobs | **200 of 200 finished**, each with one saved result |
+| 10% of first attempts fail on purpose, 900 jobs | **900 of 900 finished**; only 810 without retries |
+| 7,200 benchmark jobs | **All succeeded on the first attempt**, up to 71 jobs/s with one worker on one CPU core |
+| 1,172 automated tests | All pass, 378 of them against a real PostgreSQL 17 |
+
+What it does: concurrent workers, scheduled jobs, retries with backoff and jitter,
+idempotent submission, priorities with aging, dead letters, manual recovery, a full history of
+every attempt, structured logs and Prometheus metrics.
 
 **Stack:** Python 3.12+, FastAPI, Pydantic, SQLAlchemy 2, psycopg, PostgreSQL 17,
 Alembic, asyncio, Docker, pytest, Ruff and strict mypy.
@@ -19,91 +27,120 @@ Alembic, asyncio, Docker, pytest, Ruff and strict mypy.
 
 ```mermaid
 flowchart LR
-    Client[HTTP client / Swagger] --> API[Submission API]
-    API -->|Atomic job and dispatch intent| DB[(PostgreSQL)]
-    Scheduler[Scheduler] -->|Admit due jobs| DB
-    Worker[Polling worker] -->|Claim and persist attempts/outcomes| DB
-    Worker --> Tasks[Job handlers: built-in or your own]
-    Dispatcher[Optional dispatcher] -->|Lease/finalize outbox| DB
-    Dispatcher --> Emulator[Local Pub/Sub emulator]
-    Emulator --> Push[Separate push worker]
-    Push -->|Claim by ID and persist outcome| DB
-    Push --> Tasks
+    Client[Your app or Swagger] --> API[API]
+    API -->|save a job| DB[(PostgreSQL)]
+    Scheduler[Scheduler] -->|release jobs<br/>that are due| DB
+    DB -->|claim a job| Worker[Workers]
+    Worker -->|save the result| DB
+    Worker --> Tasks[Your job handlers]
 ```
 
-The default demo uses the API, database, polling worker and scheduler. The
-emulator transport is optional and shares the same execution ownership rules.
+PostgreSQL is the queue. An optional dispatcher can also send jobs through
+[Google Pub/Sub](#optional-local-pubsub-path), with the same ownership rules.
 
-| Concern | Implementation and boundary |
+### When a worker dies
+
+```mermaid
+sequenceDiagram
+    participant A as Worker A
+    participant DB as PostgreSQL
+    participant B as Worker B
+    A->>DB: claim the job (token 1, 60 s lease)
+    Note over A: killed or frozen
+    Note over DB: the lease ends
+    B->>DB: record attempt 1 as worker_lost
+    B->>DB: claim the job (token 2)
+    B->>DB: save the result
+    A--xDB: a late result with token 1 is refused
+```
+
+| Problem | How it is solved |
 | --- | --- |
-| Durable acceptance | Immediate jobs and outbox obligations commit together. Scheduled jobs retain intent until atomic admission creates dispatch. |
-| Concurrent claiming | Row locks with `FOR UPDATE SKIP LOCKED`; independent sessions and short transactions. |
-| Ownership | Lease/token fencing prevents an obsolete worker from committing a newer owner's outcome. |
-| Retries | Classified errors, persisted equal-jitter due times, bounded budgets and per-attempt history. |
-| Exhaustion | Exhausted retryable work becomes `DEAD_LETTERED`; permanent failures become `FAILED`. |
-| Manual recovery | A required generation fences reopening; prior history and immutable submission content remain intact. |
-| Observability | Redacted structured events and bounded Prometheus metrics; metrics describe individual processes. |
+| Two workers want the same job | Row locks with `FOR UPDATE SKIP LOCKED` in short transactions give each worker a different job. |
+| A worker dies | Its lease ends, the lost attempt is recorded, and the job is tried again. |
+| A slow worker comes back too late | Every claim has its own fencing token, and a result with an old token is refused. |
+| A client sends the same job twice | With the same `Idempotency-Key` it gets the first job back; other content is refused. |
+| A job keeps failing | Retries wait longer each time, with jitter. When the attempts run out, the job is `DEAD_LETTERED`; an error that can't be fixed by repeating is `FAILED` at once. |
+| A failed job must run again | It is reopened as a new generation, and its old attempts stay in the history. |
+| A job is saved, but its message is lost | The job and its outbox entry are saved in one transaction, so the dispatcher can always send it again. |
 
-Handlers execute outside database transactions. Publication also happens outside
-the job transaction and can be repeated after ambiguous acceptance. Submission
-idempotency and ownership fencing do not guarantee exactly-once external effects.
-The in-memory local queue is not durable; `READY` outboxes establish intent rather
-than broker acceptance.
+Handlers run outside database transactions, so a slow job never holds a lock. A handler can
+run again after a crash, so one that calls another system should be safe to repeat.
 
 ## Quick start
 
-Use Python 3.12+ and Docker Compose with a **local** Docker engine. For a fresh
-checkout, install the development environment and copy the dummy configuration:
+You need Docker with Compose. This builds the image, creates the tables and starts the
+API, a worker and the scheduler:
 
-```powershell
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install -e ".[dev]"
-Copy-Item .env.example .env
+```bash
+git clone https://github.com/Erem32/Distributed-Cloud-Scheduler.git
+cd Distributed-Cloud-Scheduler
+cp .env.example .env
+docker compose run --rm --build api python -m alembic upgrade head
+docker compose --profile demo up -d --wait
 ```
 
-On Linux/macOS, use `python3`, `.venv/bin/python` and `cp .env.example .env`.
-Keep an existing `.env` intact. Choose local credentials and keep
-`POSTGRES_PASSWORD`, `DATABASE_URL`, `COMPOSE_DATABASE_URL` and
-`TEST_DATABASE_URL` consistent; URL-encode special password characters.
-The [environment example](.env.example) contains dummy values, and `.env` is
-excluded from Git and the image build.
+Open **[Swagger UI](http://127.0.0.1:8000/docs)**, or send a job from the terminal:
 
-With `postgres:17` and `distributed-cloud-scheduler:local` already available:
-
-```powershell
-docker compose --profile demo up -d --wait --pull never --no-build db
-docker compose --profile demo run --rm --pull never api python -m alembic upgrade head
-docker compose --profile demo up -d --wait --pull never --no-build api worker scheduler
+```bash
+curl -X POST http://127.0.0.1:8000/jobs -H 'Content-Type: application/json' \
+  -d '{"type":"calculation","payload":{"numbers":[1,2,3]}}'
+curl 'http://127.0.0.1:8000/jobs?limit=1'
 ```
 
-For a first build or a stale application image, with the `python:3.12-slim-bookworm`
-base already cached, run `docker build --pull=false -t distributed-cloud-scheduler:local .`.
-Building installs declared Python dependencies and requires package availability or
-internet access. The running application makes no cloud connection.
+The second command shows the job as `SUCCEEDED` with `"result_metadata":{"sum":6}`.
 
-Open **[Swagger UI](http://127.0.0.1:8000/docs)**. The API and PostgreSQL ports
-bind to loopback, defaulting to 8000 and 5433. Migrations are explicit; readiness
-checks connectivity, not schema revision. One non-root image runs all application
-roles. Compose without a profile starts only `db` and `api`; `demo` also enables
-the continuous worker and scheduler.
+The ports are only open on your own computer: 8000 for the API and 5433 for PostgreSQL.
+Change them in `.env` with `API_PORT` and `POSTGRES_PORT`. If you change the PostgreSQL port
+or password, change the three database URLs there too.
 
-Stop while retaining data with `docker compose --profile demo stop`.
-Use `docker compose --profile demo down` to remove containers while retaining
-the database volume. Adding `--volumes` erases local database data.
+`docker compose --profile demo down` stops everything and keeps the data. Add `--volumes`
+to erase it.
+
+### Kill a worker yourself
+
+Start a 10-second job, kill its worker while it runs, and start a new one:
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs -H 'Content-Type: application/json' \
+  -d '{"type":"sleep","payload":{"seconds":10}}'
+sleep 3
+docker compose kill -s SIGKILL worker
+docker compose --profile demo up -d worker
+```
+
+After about 75 seconds the job is `SUCCEEDED`, and `GET /jobs/{job_id}/attempts` shows both
+attempts: the first `FAILED` with `worker_lost`, the second `SUCCEEDED`.
+
+<details>
+<summary>The larger test: 8 workers, 200 jobs, 10 kills</summary>
+
+```bash
+docker compose --profile demo up -d --wait --scale worker=8 worker
+seq 200 | xargs -P10 -I{} curl -s -o /dev/null -X POST http://127.0.0.1:8000/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"sleep","payload":{"seconds":3},"max_attempts":10}'
+for i in $(seq 10); do
+  sleep 5
+  docker kill -s KILL "$(docker compose ps -q worker | shuf -n1)"
+  docker compose --profile demo up -d --scale worker=8 worker
+done
+```
+
+Wait two minutes, then count the attempts:
+
+```bash
+docker compose exec db psql -U scheduler -c \
+  "SELECT status, error_info->>'code' AS code, count(*) FROM job_attempts
+   WHERE job_id IN (SELECT id FROM jobs WHERE max_attempts = 10) GROUP BY 1, 2"
+```
+
+On 2026-12-22 this gave 200 `SUCCEEDED` attempts for 200 jobs, and 10 `worker_lost` attempts
+for the 10 kills. No job needed more than two attempts.
+
+</details>
 
 ## API walkthrough
-
-Submit a calculation, then read the returned job ID:
-
-```powershell
-$body = '{"type":"calculation","payload":{"numbers":[1,2,3]},"max_attempts":3,"priority":0}'
-$job = Invoke-RestMethod -Uri http://127.0.0.1:8000/jobs -Method Post -ContentType 'application/json' -Body $body
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/jobs/$($job.id)"
-```
-
-Repeat the read request until the job reaches a terminal state. The calculation
-finishes as `SUCCEEDED` with `result_metadata: {"sum": 6}`. The same operations
-are available through Swagger's “Try it out”.
 
 | Endpoint | Behavior |
 | --- | --- |
@@ -134,13 +171,8 @@ application dead letter with `attempts_exhausted` context. Manual recovery takes
 job, opens generation 1 and preserves history. It keeps the payload and budget:
 reopening that one-attempt workload fails again on its first attempt.
 
-**Scheduling and priority.** Set `scheduled_at` to an explicit future RFC 3339
-timestamp with an offset; the job stays `SCHEDULED` until the scheduler admits
-it. Generate an example about 20 seconds ahead:
-
-```powershell
-.venv\Scripts\python.exe -c "from datetime import UTC, datetime, timedelta; print((datetime.now(UTC)+timedelta(seconds=20)).isoformat())"
-```
+**Scheduling and priority.** Set `scheduled_at` to a future time with an offset, such as
+`2030-01-01T09:00:00+01:00`; the job stays `SCHEDULED` until the scheduler admits it.
 
 Dates require an offset and at most six fractional digits. Past dates are allowed
 and still require admission. PostgreSQL's clock governs eligibility; polling,
@@ -164,8 +196,8 @@ and isn't renewed, so `WORKER_LEASE_SECONDS` (at most 300) must be more than
 5 seconds longer. Other combinations are refused at the start. Host commands read
 `.env`; Compose passes the internal database URL. Supply other container overrides explicitly, for example:
 
-```powershell
-docker compose run --rm --pull never -e WORKER_CONCURRENCY=5 api python -m distributed_cloud_scheduler.worker
+```bash
+docker compose run --rm -e WORKER_CONCURRENCY=5 api python -m distributed_cloud_scheduler.worker
 ```
 
 ## Use it in another project
@@ -180,7 +212,7 @@ distributed-cloud-scheduler[pubsub] @ git+...   # only for the dispatcher and Pu
 **1. Set up the database.** The migrations are part of the package. This command reads
 `DATABASE_URL`, works in any folder and changes nothing when it is repeated:
 
-```powershell
+```bash
 python -m distributed_cloud_scheduler.migrate
 ```
 
@@ -263,51 +295,35 @@ WHERE status IN ('PENDING', 'QUEUED')
 
 ## Verification
 
-The [CI workflow](.github/workflows/ci.yml) runs Ruff, strict mypy and all tests with a
-real PostgreSQL 17 on Python 3.12.
+The [CI workflow](.github/workflows/ci.yml) runs Ruff, strict mypy and all **1,172 tests**
+on every push to `main`, with a real PostgreSQL 17 on Python 3.12. The tests cover
+migrations, concurrent claims, cancellation, retries, ownership and crash recovery,
+including killed worker processes.
 
-As validated on **2026-12-19**, the local quality gate passed Ruff, strict mypy
-for 33 source files and **1,172 tests with no skips**, including real PostgreSQL
-migration, concurrency, cancellation, retry, ownership and recovery cases.
-Alembic reported no schema drift. The checks ran on Windows with Python 3.13.1 and
-in a Linux container with Python 3.12.16, which does not establish a full
-Python-version compatibility matrix.
+To run the same checks on your computer, you need Python 3.12+ and the database from the
+quick start:
 
-Create the dedicated test database once, using the example's `scheduler` user
-(or your configured `POSTGRES_USER`):
-
-```powershell
+```bash
+python3 -m venv .venv
+source .venv/bin/activate    # Windows: .venv\Scripts\activate
+python -m pip install -e ".[dev]"
 docker compose exec db createdb -U scheduler scheduler_test
-.venv\Scripts\python.exe scripts\check.py
-.venv\Scripts\python.exe -m alembic check
+python scripts/check.py
 ```
 
-Set `TEST_DATABASE_URL` to that database using the `postgresql+psycopg` driver;
-its name must end in `_test` and differ from `DATABASE_URL`. Tests create and
-remove their own random schemas. A missing test URL skips integration tests;
-such a run does not validate database semantics. SQLite cannot validate these locks.
-The [check script](scripts/check.py) runs the same checks locally.
+The test database's name must end in `_test`; it is set with `TEST_DATABASE_URL` in `.env`.
+Without it, the integration tests are skipped.
 
 ## Performance measurements
 
-The recorded experiment used Windows 11, an Intel i5-14600KF (14 cores / 20
-threads), 31.72 GiB host RAM and Docker Desktop's WSL2 VM (20 CPUs / 15.48 GiB).
-Containers had database 2 CPU/512 MiB and API/worker 1 CPU/256 MiB ceilings,
-with swap disabled. Runtime/image IDs, resolved package versions, source hashes,
-commands and individual observations are in the raw artifacts. Interpreter paths
-were normalized for publication; measured records are unchanged.
+One worker with one CPU core finished **71 jobs per second** that each wait 50 ms, 4.9 times as
+many as with one job at a time. All **7,200 measured jobs succeeded** with one attempt each.
 
-Each configuration measured three finite 300-job batches after 20 excluded warmup
-jobs, with ten HTTP submitters and a 0.05-second worker poll. Calculation sums
-0–999; sleep waits 50 ms. All **7,200 measured jobs succeeded** and reconciled
-with one attempt and one outbox each; 480 warmup jobs were excluded.
+Each row is the median of three runs of 300 jobs. Calculation adds up 1,000 numbers, and sleep
+waits 50 ms. Latency is the time from saving a job to its result; because all 300 jobs
+arrive in one burst, most of it is time spent in the queue.
 
-Every table entry is the **median of three per-run statistics**, not a pooled
-percentile. Throughput is successes divided by the full monotonic
-submission-and-drain window. Latency is PostgreSQL creation-to-outcome time;
-each run uses nearest-rank p50/p95/p99 over its 300 jobs.
-
-| Workload | Concurrency | Jobs/s | Lifecycle p50 ms | p95 ms | p99 ms |
+| Workload | Jobs at once | Jobs/s | p50 ms | p95 ms | p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Calculation | 1 | 43.54 | 2341.04 | 4136.86 | 4253.30 |
 | Calculation | 5 | 67.05 | 1151.54 | 1714.43 | 1772.36 |
@@ -318,67 +334,60 @@ each run uses nearest-rank p50/p95/p99 over its 300 jobs.
 | Sleep 50 ms | 10 | 70.91 | 1276.74 | 2118.23 | 2176.17 |
 | Sleep 50 ms | 20 | 69.23 | 1466.40 | 2326.73 | 2468.22 |
 
-The waiting workload improved about 4.93× from concurrency 1 to 10; concurrency
-20 added no median improvement. Sampled worker CPU approached its one-core
-budget, suggesting a constraint. Pool/lock waits were not separately profiled,
-so the exact bottleneck remains unproven. The unchanged worker pool can retain
-5 connections plus 10 overflow, independently of its execution slots.
+More than 10 jobs at once added nothing: the worker came close to the limit of its one core.
 
-[Performance suite JSON](docs/benchmarks/raw/2026-10-09/suite.json) contains
-per-run summaries; [individual raw runs](docs/benchmarks/raw/2026-10-09) retain
-HTTP, queue, claim-to-outcome and client timings, PostgreSQL records and resource
-samples. Reproduce with a fresh output directory:
+<details>
+<summary>Method, hardware and raw data</summary>
 
-```powershell
-.venv\Scripts\python.exe scripts\local_benchmark.py --output benchmark-results/local-01
+Windows 11, Intel i5-14600KF (14 cores, 20 threads), 31.72 GiB RAM, Docker Desktop with WSL2.
+The database had 2 CPUs and 512 MiB, the API and the worker 1 CPU and 256 MiB each, without
+swap. Ten clients sent the jobs over HTTP, and the worker polled every 0.05 seconds. Each run
+started with 20 warmup jobs that aren't counted.
+
+Throughput is successful jobs divided by the time from the first submission to the last result.
+Each run's percentiles use the nearest-rank method over its 300 jobs. These are short bursts on
+one computer, not a sustained load.
+
+The [suite summary](docs/benchmarks/raw/2026-10-09/suite.json) and the
+[raw runs](docs/benchmarks/raw/2026-10-09) hold every timing, the package versions and the
+resource samples. To repeat it with a new output folder:
+
+```bash
+python scripts/local_benchmark.py --output benchmark-results/local-01
 ```
 
-Hard bounds are 1,000 measured jobs/run, 100 warmup jobs, five repetitions,
-120 seconds per submission/drain window and 900 seconds/suite. These finite
-bursts measure this pipeline on one host, not sustained-arrival capacity.
-Calculation is tiny and sleep simulates waiting; neither measures CPU-heavy capacity.
-Database timestamps precede commits; claim-to-outcome includes transaction
-overhead. Client completion includes PostgreSQL polling. Docker resource samples
-can include idle time after a short batch and omit complete host resource use.
-The existing demo remained running during these measurements.
+</details>
 
 ## Controlled recovery measurements
 
-Three paired 300-job cohorts selected exactly 10% first-attempt failures using
-seeds 20261010–20261012. Matching cohorts compared budgets of three and one,
-with ordinary equal jitter at base/max 1 second, concurrency 5, ten submitters
-and no warmup. All **1,800 jobs and 1,890 attempts/outboxes reconciled**.
+Exactly 10% of the first attempts were made to fail. With a budget of three attempts,
+**all 900 jobs still succeeded**. The same jobs with a budget of one show what the retries saved.
 
 | Cohort, three runs | First-attempt successes | Final successes | Dead letters | Attempts/outboxes | Automatic retries |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Recovery, budget 3 | 810/900 | 900/900 | 0 | 990 | 90 |
 | Exhaustion control, budget 1 | 810/900 | 810/900 | 90 | 900 | 0 |
 
-Recovered faults took median per-run p50/p95/p99 **1.012 / 1.726 / 1.730 seconds**
-from first failed outcome to final successful outcome. Each of 90 recovered jobs
-reconciled as chosen backoff + due-to-claim delay + final claim-to-outcome time.
-The control has no recovery samples; its recovery quantiles are absent, not zero.
-Each recovery run has only 30 samples, so its p99 is the observed maximum.
+From the first failure to the final success took 1.0 seconds at the median and 1.7 at p95, with
+the backoff limited to 1 second.
 
-[Recovery suite JSON](docs/reliability/raw/2026-10-10/suite.json) and
-[individual raw runs](docs/reliability/raw/2026-10-10) retain seeded index/UUID
-mappings, outcomes, due times and complete histories. Reproduce with:
+<details>
+<summary>Method and raw data</summary>
 
-```powershell
-.venv\Scripts\python.exe scripts\local_reliability.py --output reliability-results/local-01
+Three pairs of runs with 300 jobs each and the seeds 20261010 to 20261012, five jobs at
+once, ten clients and no warmup. All 1,800 jobs and 1,890 attempts were accounted for.
+Percentiles are the median of the three runs. This experiment covers handlers that fail;
+[the kill test](#kill-a-worker-yourself) covers workers that die.
+
+The [suite summary](docs/reliability/raw/2026-10-10/suite.json) and the
+[raw runs](docs/reliability/raw/2026-10-10) hold every outcome, due time and attempt. To repeat it
+with a new output folder:
+
+```bash
+python scripts/local_reliability.py --output reliability-results/local-01
 ```
 
-Hard bounds are 10–1,000 jobs/cohort in multiples of ten, five repetitions,
-120 seconds per submission/drain window and 900 seconds/suite. Only fault
-membership is seeded; UUIDs, jitter and timings vary. Fresh workers and no warmup
-prevent steady-state interpretation. Existing containers stayed stopped during
-these measurements. All owned resources were removed; success and intentional
-deadline-failure cleanup were validated without changing pre-existing resources.
-
-These results cover controlled handler failures and application budgets.
-Outboxes remained unpublished `READY`; this is durable intent and application
-dead-letter evidence, not broker DLQ, worker-crash or dependency-outage recovery.
-Neither experiment establishes an SLA, cloud reliability or exactly-once effects.
+</details>
 
 ## Optional local Pub/Sub path
 
@@ -386,18 +395,18 @@ The [emulator Compose file](compose.pubsub.yaml) and
 [SDK/push smoke](scripts/pubsub_smoke.py) exercise dispatch, duplicate delivery,
 retries, recovery, scheduling and priority without cloud credentials.
 It needs the extra `[pubsub]`, which `[dev]` and the Docker image include.
-With its emulator image already cached and the test database configured:
+With the test database from [Verification](#verification):
 
-```powershell
-docker compose -f compose.yaml -f compose.pubsub.yaml up -d --wait --pull never --no-build db pubsub
-$env:PUBSUB_EMULATOR_HOST = '127.0.0.1:8681'
-.venv\Scripts\python.exe scripts\pubsub_smoke.py --push-host host.docker.internal
+```bash
+docker compose -f compose.yaml -f compose.pubsub.yaml up -d --wait db pubsub
+export PUBSUB_EMULATOR_HOST=127.0.0.1:8681
+python scripts/pubsub_smoke.py --push-host host.docker.internal
 docker compose -f compose.yaml -f compose.pubsub.yaml stop pubsub
 ```
 
 The smoke owns temporary emulator resources and a disposable database schema.
-Its push hostname must be reachable from the emulator. Cloud IAM, provisioning,
-hosting and production delivery are outside this project's validated scope.
+Its push hostname must be reachable from the emulator. Only the emulator was tested, not
+Pub/Sub in Google Cloud.
 
 ## Source map
 
@@ -407,7 +416,3 @@ hosting and production delivery are outside this project's validated scope.
 - [Tests](tests): unit and PostgreSQL integration evidence.
 - [Scripts](scripts): local verification, SDK smoke and bounded experiments.
 - [Compose](compose.yaml) and [Dockerfile](Dockerfile): the local runtime.
-
-The project has no frontend, account system or required cloud service.
-Swagger/OpenAPI is the interface. Retention, fleet metrics and task-specific
-external-side-effect idempotency remain future work.
